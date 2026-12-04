@@ -30,7 +30,8 @@ Usage
 
 Outputs (in --out):
     bvs_reference_<target>_<outcome>.json   phase A and phase B summaries
-    bvs_reference_<target>_<outcome>_rep0.npz   grid and posteriors of replicate 0
+    bvs_reference_<target>_<outcome>_rep0.npz   grid, posteriors and batch counts
+                                            (y_low, m_low, y_high, m_high) of replicate 0
     bvs_reference_<target>_<outcome>.png    joint prior and posteriors, replicate 0
 """
 
@@ -118,19 +119,21 @@ def local_only(y: int, m: int, truth_level: float) -> dict:
 def run(model: GridModel, truth: dict, rng: np.random.Generator, keep: bool = False):
     log_post = model.log_prior.copy()
     rows, kept = [], [log_post.copy()] if keep else None
+    counts = []
     m_cum = y_cum = 0
     for inc in INCREMENTS:
         m_high = rng.binomial(inc, model.w)
         m_low = inc - m_high
         y_low = rng.binomial(m_low, truth["p_low"])
         y_high = rng.binomial(m_high, truth["p_high"])
+        counts.append((y_low, m_low, y_high, m_high))
         log_post += model.log_lik(y_low, m_low, y_high, m_high)  # new batch only
         m_cum, y_cum = m_cum + inc, y_cum + y_low + y_high
         rows.append({"n": m_cum, "combined": model.summarise(log_post, truth),
                      "local": local_only(y_cum, m_cum, truth["level"])})
         if keep:
             kept.append(log_post.copy())
-    return rows, kept
+    return rows, (kept, np.array(counts)) if keep else None
 
 
 def aggregate(reps: list[list[dict]], truth: dict) -> list[dict]:
@@ -198,11 +201,12 @@ def main() -> None:
     phase_a = model.summarise(model.log_prior, truth)
 
     rng = np.random.default_rng(SEED)
-    reps, kept0 = [], None
+    reps, kept0, counts0 = [], None, None
     for r in range(REPLICATES):
-        rows, kept = run(model, truth, rng, keep=(r == 0))
+        rows, extra = run(model, truth, rng, keep=(r == 0))
         reps.append(rows)
-        kept0 = kept if r == 0 else kept0
+        if r == 0:
+            kept0, counts0 = extra
 
     result = {
         "source": args.source, "target": args.target, "outcome": args.outcome,
@@ -217,7 +221,8 @@ def main() -> None:
     stem = f"bvs_reference_{args.target}_{args.outcome}"
     (args.out / f"{stem}.json").write_text(json.dumps(result, indent=2))
     np.savez_compressed(args.out / f"{stem}_rep0.npz", delta=model.d, a=model.a,
-                        log_post=np.stack(kept0))
+                        log_post=np.stack(kept0), c_of_a=model.c,
+                        counts=counts0)  # columns: y_low, m_low, y_high, m_high
     plot(model, kept0, truth, args.out / f"{stem}.png")
 
     pa = phase_a
